@@ -29,6 +29,10 @@ _ASK = re.compile(
     r"^\s*(what|which|who|where|when|why|how|is|are|does|do|did|can|could|has|have)\b",
     re.IGNORECASE,
 )
+_CONTEXT = re.compile(
+    r"^\s*(what|why|how|who|when|where|tell me|summarize)\b",
+    re.IGNORECASE,
+)
 _VALUE = re.compile(r"\bis\b\s*|[=:]\s*", re.IGNORECASE)
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
 _TRUE = {"true", "yes", "1"}
@@ -43,17 +47,19 @@ class Turn:
 
 
 def classify_turn(user_text: str, pack: PackManager) -> Turn:
-    """Fact or question when exactly one ontology phrase remains. Otherwise a directive."""
+    """Fact or question for one ontology phrase. An open question is a context question."""
     text = str(user_text or "")
     spans = _match_spans(text, _catalog(pack))
-    if len(spans) != 1:
+    if len(spans) == 1:
+        field_id, _start, end = spans[0]
+        value = _value_span(text, end)
+        if value is not None:
+            return Turn("fact", field_id, value)
+        if "?" in text or _ASK.match(text):
+            return Turn("question", field_id)
         return Turn("directive")
-    field_id, _start, end = spans[0]
-    value = _value_span(text, end)
-    if value is not None:
-        return Turn("fact", field_id, value)
-    if "?" in text or _ASK.match(text):
-        return Turn("question", field_id)
+    if _is_context_question(text):
+        return Turn("context_question")
     return Turn("directive")
 
 
@@ -105,6 +111,11 @@ def declared_lanes(playbook: dict[str, Any]) -> set[str]:
     for key in ("default_action", "exception_review"):
         _add_lane(found, playbook.get(key))
     return found
+
+
+def _is_context_question(text: str) -> bool:
+    stripped = text.strip()
+    return bool(stripped.endswith("?") or _CONTEXT.match(text))
 
 
 def _add_lane(found: set[str], action: Any) -> None:

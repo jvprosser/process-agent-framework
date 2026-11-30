@@ -120,6 +120,8 @@ def test_classifier_uses_the_longest_field_phrase_and_ignores_comments():
     assert derived_question.kind == "question"
     assert derived_question.field_id == "has_incident_report_number"
 
+    assert classify_turn("what happened in the accident", pack).kind == "context_question"
+    assert classify_turn("status?", pack).kind == "context_question"
     assert classify_turn("write the police-report letter", pack).kind == "directive"
     assert classify_turn("status", pack).kind == "directive"
     both = "the incident report number is INC-1 and has police report is true"

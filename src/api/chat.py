@@ -354,6 +354,129 @@ def _stamp(role: str, agent_role: str | None, lane: str, text: str) -> dict[str,
     }
 
 
+def _context_question(
+    *,
+    pack: PackManager,
+    pack_id: str,
+    run_id: str,
+    entity_id: str,
+    lane: str,
+    user_text: str,
+    dialect: str,
+    route: dict[str, Any],
+    directives: list[dict[str, Any]],
+    intake_cot: list[str],
+    client: Any,
+) -> ChatResponse:
+    """Answer from the lane view. The playbook write does not run."""
+    if not _lane_eligible(directives, lane, pack):
+        return _response(
+            pack_id=pack_id,
+            run_id=run_id,
+            entity_id=entity_id,
+            terminal=False,
+            dialect=dialect,
+            chat_text=f"Lane {lane} has no active directive.",
+            routing_summary=_summary_from(project_directive(directives, lane)),
+            checks=list(route.get("checks") or []),
+            directives=directives,
+            debug_cot=intake_cot,
+            playbook=pack.playbook,
+        )
+    source = _lane_source(directives, lane, pack.playbook)
+    if source is None:
+        return _response(
+            pack_id=pack_id,
+            run_id=run_id,
+            entity_id=entity_id,
+            terminal=False,
+            dialect=dialect,
+            chat_text=f"Lane {lane} has no active directive.",
+            routing_summary=_summary_from(project_directive(directives, lane)),
+            checks=list(route.get("checks") or []),
+            directives=directives,
+            debug_cot=intake_cot,
+            playbook=pack.playbook,
+        )
+    spoken = _route_from_directive(source, entity_id)
+    spoken["routing_summary"] = route.get("routing_summary")
+    spoken["checks"] = route.get("checks")
+    spoken["http_run_id"] = run_id
+    spoken["debug_cot"] = list(intake_cot)
+    transcript = load_lane_transcript(entity_id, lane)
+    transcript.append(_stamp("user", None, lane, user_text))
+    specialist = run_specialist(spoken, client, pack, transcript, read_only=True)
+    reply = str(specialist.get("text") or "")
+    transcript.append(_stamp("assistant", _agent_for_lane(directives, lane), lane, reply))
+    save_lane_transcript(entity_id, lane, transcript)
+    projected = project_directive(directives, lane)
+    acted = {
+        "letter_on_request": bool((projected or {}).get("letter_on_request")),
+        "view_data": specialist.get("route_json", {}).get("view_data"),
+    }
+    return _response(
+        pack_id=pack_id,
+        run_id=run_id,
+        entity_id=entity_id,
+        active_lane=lane,
+        terminal=bool((projected or {}).get("terminal", False)),
+        dialect=dialect,
+        chat_text=reply,
+        routing_summary=_summary_from(projected),
+        checks=list(route.get("checks") or []),
+        route=acted,
+        directives=directives,
+        lane_messages=transcript,
+        debug_cot=list(specialist.get("debug_cot") or []),
+        playbook=pack.playbook,
+    )
+
+
+def _lane_eligible(directives: list[dict[str, Any]], lane: str, pack: PackManager) -> bool:
+    gate = next((item for item in directives if item.get("blocking") is True), None)
+    if gate is None:
+        return any(str(item.get("lane") or "") == lane for item in directives)
+    return lane in declared_lanes(pack.playbook)
+
+
+def _lane_source(
+    directives: list[dict[str, Any]],
+    lane: str,
+    playbook: dict[str, Any],
+) -> dict[str, Any] | None:
+    for item in directives:
+        if str(item.get("lane") or "") == lane:
+            return item
+    actions = playbook.get("actions") or {}
+    if isinstance(actions, dict):
+        for entries in actions.values():
+            if not isinstance(entries, list):
+                continue
+            for action in entries:
+                if isinstance(action, dict) and str(action.get("lane") or "").strip() == lane:
+                    return _action_directive(action)
+    for key in ("default_action", "exception_review"):
+        action = playbook.get(key)
+        if isinstance(action, dict) and str(action.get("lane") or "").strip() == lane:
+            return _action_directive(action)
+    return None
+
+
+def _action_directive(action: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "directive_id": str(action.get("step") or "lane"),
+        "lane": str(action.get("lane") or "").strip(),
+        "agent_role": action.get("agent"),
+        "next_step": action.get("step"),
+        "routing_reason": "",
+        "blocking": bool(action.get("blocking")),
+        "terminal": bool(action.get("terminal")),
+        "write": action.get("write"),
+        "allowed_tools": list(action.get("tools") or []),
+        "letter_on_request": bool(action.get("letter_on_request", False)),
+    }
+
+
 def _classified_turn(
     *,
     pack: PackManager,
@@ -508,6 +631,20 @@ def chat(request: ChatRequest) -> ChatResponse:
                     route=route,
                     directives=directives,
                     intake_cot=intake_cot,
+                )
+            if turn.kind == "context_question":
+                return _context_question(
+                    pack=pack,
+                    pack_id=request.pack_id,
+                    run_id=run_id,
+                    entity_id=entity_id,
+                    lane=requested_lane,
+                    user_text=request.user_text,
+                    dialect=dialect,
+                    route=route,
+                    directives=directives,
+                    intake_cot=intake_cot,
+                    client=client,
                 )
         selected, notice = select_directive(directives, request.lane)
         if selected is None:

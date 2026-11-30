@@ -308,11 +308,15 @@ def _lane_path(entity: str, lane: str):
     return session_dir() / f"entry_{entity}_chat_{lane}.json"
 
 
+_READ_ONLY_EMPTY = "Unable to answer from the current view data."
+
+
 def run_specialist(
     route_json: dict,
     client: Mistral,
     pack: PackManager,
     history: list[dict[str, Any]] | None = None,
+    read_only: bool = False,
 ) -> dict:
     """Run the playbook role with only its allowed tools, then summarize."""
     if not isinstance(route_json, dict):
@@ -332,22 +336,33 @@ def run_specialist(
         logs.append(f"run_named_query {view_label} {json.dumps(params)}")
     else:
         route_json["view_data"] = {}
-    write_label = _permitted_write(route_json, pack, allowed)
-    set_assertion_context(
-        role=role,
-        lane=str(route_json.get("lane") or ""),
-        http_run_id=str(route_json.get("http_run_id") or ""),
-    )
-    bound = _bound_tools(pack, allowed)
+    write_label = None if read_only else _permitted_write(route_json, pack, allowed)
+    if not read_only:
+        set_assertion_context(
+            role=role,
+            lane=str(route_json.get("lane") or ""),
+            http_run_id=str(route_json.get("http_run_id") or ""),
+        )
+    bound = _read_only_tools(pack, allowed) if read_only else _bound_tools(pack, allowed)
     text, invocations, model_logs = _specialist_text(
-        client, prompt, route_json, bound, allowed, write_label, pack, history
+        client,
+        prompt,
+        route_json,
+        bound,
+        allowed,
+        write_label,
+        pack,
+        history,
+        read_only=read_only,
+        session_entry=_session_entry(route_json) if read_only else None,
     )
     logs.extend(model_logs)
     patched = state_mutated() and any(
         item.get("tool") == "patch_session_field" for item in invocations
     )
     if (
-        write_label
+        not read_only
+        and write_label
         and not patched
         and not any(item.get("label") == write_label for item in invocations)
     ):
@@ -355,7 +370,7 @@ def run_specialist(
         logs.append(f"run_named_write {write_label}")
     text = _sanitize_chat_text(text)
     if not text:
-        text = _summary(route_json)
+        text = _READ_ONLY_EMPTY if read_only else _summary(route_json)
     return {
         "text": text,
         "route_json": route_json,
@@ -434,31 +449,51 @@ def _specialist_text(
     write_label: str | None,
     pack: PackManager,
     history: list[dict[str, Any]] | None = None,
+    read_only: bool = False,
+    session_entry: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
-    instruction = (
-        "Follow the routing JSON. Do not change next_step, agent_role, "
-        "or allowed_tools. "
-    )
-    if write_label:
-        instruction += (
-            f"Call run_named_write once with label {write_label}, unless this "
-            "turn records a user fact with patch_session_field. "
+    if read_only:
+        instruction = (
+            "Answer the user's question concisely using only the view_data and "
+            "session entry in this message. Do not perform a playbook write. "
+            "Do not call run_named_write or patch_session_field. "
+            "Respond directly to the user in plain, concise language. Do not include "
+            "internal planning, tool-call deliberation, or chain-of-thought reasoning "
+            "in your response."
         )
-    instruction += (
-        "Then reply with a short plain-language summary. "
-        "Respond directly to the user in plain, concise language. Do not include "
-        "internal planning, tool-call deliberation, or chain-of-thought reasoning "
-        "in your response."
-    )
-    route_brief = json.dumps(
-        {
-            "routing_summary": route_json.get("routing_summary"),
-            "next_step": route_json.get("next_step"),
-            "agent_role": route_json.get("agent_role"),
-            "write": write_label,
-            "allowed_tools": allowed,
-        }
-    )
+        route_brief = json.dumps(
+            {
+                "next_step": route_json.get("next_step"),
+                "agent_role": route_json.get("agent_role"),
+                "view_data": route_json.get("view_data") or {},
+                "session_entry": session_entry or {},
+            }
+        )
+    else:
+        instruction = (
+            "Follow the routing JSON. Do not change next_step, agent_role, "
+            "or allowed_tools. "
+        )
+        if write_label:
+            instruction += (
+                f"Call run_named_write once with label {write_label}, unless this "
+                "turn records a user fact with patch_session_field. "
+            )
+        instruction += (
+            "Then reply with a short plain-language summary. "
+            "Respond directly to the user in plain, concise language. Do not include "
+            "internal planning, tool-call deliberation, or chain-of-thought reasoning "
+            "in your response."
+        )
+        route_brief = json.dumps(
+            {
+                "routing_summary": route_json.get("routing_summary"),
+                "next_step": route_json.get("next_step"),
+                "agent_role": route_json.get("agent_role"),
+                "write": write_label,
+                "allowed_tools": allowed,
+            }
+        )
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": prompt + "\n\n" + instruction + "\n" + route_brief},
     ]
@@ -485,13 +520,18 @@ def _specialist_text(
         return "", [], [f"specialist model error: {exc}"]
     message = _choice_message(response)
     logs = _message_lines("specialist", message)
-    raw = _content(message)
+    raw_content = _raw_content(message)
+    xml_source = raw_content if isinstance(raw_content, str) else ""
+    visible = _content(message)
     invocations: list[dict[str, Any]] = []
     for call in _tool_calls(message):
         recorded = _dispatch_allowed(call, allowed, write_label, route_json, pack)
         if recorded is not None:
             invocations.append(recorded)
-    for name, label in _xml_tool_calls(raw):
+    for name, label in _xml_tool_calls(xml_source):
+        if read_only and name in {"run_named_write", "patch_session_field"}:
+            logs.append(f"specialist xml tool {name} {label} ignored")
+            continue
         if any(item.get("tool") == name and item.get("label") == label for item in invocations):
             continue
         if not _label_allowed(name, label, allowed, write_label):
@@ -500,7 +540,7 @@ def _specialist_text(
         result = run_named_write(label, _write_params(route_json, pack))
         invocations.append({"tool": name, "label": label, "result": result})
         logs.append(f"specialist xml run_named_write {label}")
-    return raw.strip(), invocations, logs
+    return visible.strip(), invocations, logs
 
 
 def _sanitize_chat_text(raw_text: str) -> str:
@@ -635,6 +675,31 @@ def _permitted_write(
     if text in allowed or (text in writes and "run_named_write" in allowed):
         return text
     raise RuntimeError(f"Write label {text} is not in allowed_tools")
+
+
+def _read_only_tools(pack: PackManager, allowed: list[str]) -> list[Any]:
+    """The context-question tool list: the named read, and nothing that writes."""
+    allowed_set = set(allowed)
+    reads = set((pack.catalog.get("reads") or {}))
+    if "run_named_query" in allowed_set or allowed_set & reads:
+        return [run_named_query]
+    return []
+
+
+def _session_entry(route_json: dict[str, Any]) -> dict[str, Any]:
+    from rules_engine.studio_io import graph_artifact_path
+
+    entity = str(route_json.get("entity_id") or "").strip()
+    if not entity:
+        return {}
+    path = graph_artifact_path(entity)
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _bound_tools(pack: PackManager, allowed: list[str]) -> list[Any]:
