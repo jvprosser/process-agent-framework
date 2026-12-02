@@ -192,3 +192,95 @@ def test_context_question_during_a_gate_stays_on_the_lane(monkeypatch, tmp_path)
     transcript = json.loads((tmp_path / "entry_401_chat_PD.json").read_text(encoding="utf-8"))
     assert transcript[-1]["agent_role"] is None
     assert transcript[-1]["lane"] == "PD"
+
+
+_WAITING = {
+    "has_police_report": False,
+    "has_collect_incident_sms": True,
+    "incident_report_number": "",
+    "has_fault_determination": False,
+    "has_injury": True,
+}
+_PD_HEADER = (
+    "WaitForIncidentNumber\n\n"
+    "An SMS requesting the incident report number was already sent → WaitForIncidentNumber."
+)
+_BI_HEADER = (
+    "BiClaimsReview\n\n"
+    "Injury or BI liability coverage is present → BiClaimsReview."
+)
+
+
+def test_status_question_returns_the_lane_header(monkeypatch, tmp_path):
+    body, writes, client = _post(
+        monkeypatch,
+        tmp_path,
+        {
+            "user_text": "what is the current status of 401",
+            "pack_id": "claims",
+            "entity_id": "401",
+            "lane": "PD",
+            "_signals": dict(_WAITING),
+        },
+    )
+    assert writes == []
+    assert client.chat.complete_calls == 1
+    assert client.chat.specialist_tools == []
+    assert body["content"]["chat_text"] == _PD_HEADER
+    assert body["content"]["lane_messages"][-1]["text"] == _PD_HEADER
+    assert body["content"]["lane_messages"][-1]["agent_role"] == "PdClaimsAgent"
+    assert body["content"]["routing_summary"]["next_step"] == "WaitForIncidentNumber"
+    assert "status: lane header" in body["meta"]["debug_cot"]
+
+
+def test_status_question_uses_the_lane_that_was_asked(monkeypatch, tmp_path):
+    body, writes, client = _post(
+        monkeypatch,
+        tmp_path,
+        {
+            "user_text": "tell me the status",
+            "pack_id": "claims",
+            "entity_id": "401",
+            "lane": "BI",
+            "_signals": dict(_WAITING),
+        },
+    )
+    assert writes == []
+    assert client.chat.complete_calls == 1
+    assert body["content"]["chat_text"] == _BI_HEADER
+    assert body["content"]["routing_summary"]["lane"] == "BI"
+    assert body["content"]["routing_summary"]["next_step"] == "BiClaimsReview"
+    assert any(item["lane"] == "PD" for item in body["content"]["routing_directives"])
+
+
+def test_bare_status_returns_the_lane_header(monkeypatch, tmp_path):
+    body, writes, client = _post(
+        monkeypatch,
+        tmp_path,
+        {
+            "user_text": "status",
+            "pack_id": "claims",
+            "entity_id": "401",
+            "lane": "PD",
+            "_signals": dict(_WAITING),
+        },
+    )
+    assert writes == []
+    assert client.chat.complete_calls == 1
+    assert body["content"]["chat_text"] == _PD_HEADER
+
+
+def test_named_status_field_stays_a_field_question(monkeypatch, tmp_path):
+    body, writes, client = _post(
+        monkeypatch,
+        tmp_path,
+        {
+            "user_text": "what is the policy status code?",
+            "pack_id": "claims",
+            "entity_id": "401",
+            "lane": "PD",
+        },
+    )
+    assert writes == []
+    assert client.chat.complete_calls == 1
+    assert body["content"]["chat_text"] == "policy_status_code is not on file yet."

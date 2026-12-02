@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -46,6 +47,13 @@ from core.turn_classifier import classify_turn, coerce_fact_value, declared_lane
 
 _PACKS = Path(__file__).resolve().parents[2] / "packs"
 _MISSING_ID = "I couldn't find an ID in your request. Include the entity id and try again."
+_STATUS_WORD = re.compile(r"(?<!\w)status(?!\w)", re.IGNORECASE)
+_STATUS_ONLY = re.compile(
+    r"^\s*(?:what(?:'s| is)\s+)?"
+    r"(?:the\s+current\s+|the\s+|current\s+)?"
+    r"status(?:\s+of\b.*)?\s*\??\s*$",
+    re.IGNORECASE,
+)
 
 router = APIRouter()
 
@@ -324,6 +332,25 @@ def _agent_for_lane(directives: list[dict[str, Any]], lane: str) -> str | None:
     return None
 
 
+def _asks_for_status(text: str, kind: str) -> bool:
+    """A lane-status ask. A named ontology field keeps its own question path."""
+    raw = str(text or "").strip()
+    if kind == "context_question":
+        return bool(_STATUS_WORD.search(raw))
+    if kind == "directive":
+        return bool(_STATUS_ONLY.fullmatch(raw))
+    return False
+
+
+def _lane_header(directive: dict[str, Any]) -> str:
+    """The two lines the lane pane header shows."""
+    step = str(directive.get("next_step") or "").strip()
+    reason = str(directive.get("routing_reason") or "").strip()
+    if step and reason:
+        return f"{step}\n\n{reason}"
+    return step or reason
+
+
 def _question_line(field_id: str, value: Any) -> str:
     if value is None or value == "":
         return f"{field_id} is not on file yet."
@@ -356,6 +383,61 @@ def _stamp(role: str, agent_role: str | None, lane: str, text: str) -> dict[str,
         "text": text,
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+
+
+def _status_turn(
+    *,
+    pack: PackManager,
+    pack_id: str,
+    run_id: str,
+    entity_id: str,
+    lane: str,
+    user_text: str,
+    dialect: str,
+    route: dict[str, Any],
+    directives: list[dict[str, Any]],
+    intake_cot: list[str],
+) -> ChatResponse:
+    """Reply with the speaking lane's pane header. No specialist call."""
+    match = next((item for item in directives if str(item.get("lane") or "") == lane), None)
+    if match is None:
+        return _response(
+            pack_id=pack_id,
+            run_id=run_id,
+            entity_id=entity_id,
+            terminal=False,
+            dialect=dialect,
+            chat_text=f"Lane {lane} has no active directive.",
+            routing_summary=_summary_from(project_directive(directives, lane)),
+            checks=list(route.get("checks") or []),
+            directives=directives,
+            debug_cot=intake_cot,
+            playbook=pack.playbook,
+        )
+    reply = _lane_header(match)
+    role = match.get("agent_role")
+    transcript = _append_exchange(
+        entity_id,
+        lane,
+        user_text,
+        reply,
+        str(role) if role else None,
+    )
+    return _response(
+        pack_id=pack_id,
+        run_id=run_id,
+        entity_id=entity_id,
+        active_lane=lane,
+        terminal=bool(match.get("terminal", False)),
+        dialect=dialect,
+        chat_text=reply,
+        routing_summary=_summary_from(match),
+        checks=list(route.get("checks") or []),
+        directives=directives,
+        lane_messages=transcript,
+        debug_cot=[*intake_cot, "status: lane header"],
+        playbook=pack.playbook,
+    )
 
 
 def _context_question(
@@ -780,6 +862,19 @@ def chat(request: ChatRequest) -> ChatResponse:
                     user_text=request.user_text,
                     dialect=dialect,
                     turn=classified,
+                    route=route,
+                    directives=directives,
+                    intake_cot=intake_cot,
+                )
+            if _asks_for_status(request.user_text, classified.kind):
+                return _status_turn(
+                    pack=pack,
+                    pack_id=request.pack_id,
+                    run_id=run_id,
+                    entity_id=entity_id,
+                    lane=requested_lane,
+                    user_text=request.user_text,
+                    dialect=dialect,
                     route=route,
                     directives=directives,
                     intake_cot=intake_cot,
