@@ -18,6 +18,8 @@ from core.agent_loop import (
     pending_forms_for,
     project_directive,
     reject_entity_id,
+    _read_params,
+    _view_label,
     run_intake,
     run_orchestrator,
     run_specialist,
@@ -28,6 +30,7 @@ from core.agent_loop import (
 from core.config import fact_assertions_enabled
 from core.mistral_client import local_client
 from core.pack_manager import PackManager
+from core.skills import Skill, match_skill, render_template, run_named_tool, tool_trace
 from core.tools import (
     build_session_graph,
     catalog_dialect,
@@ -35,6 +38,7 @@ from core.tools import (
     flush_fact_assertions,
     patch_session_field,
     reset_assertion_state,
+    run_named_query,
     set_assertion_context,
     state_mutated,
 )
@@ -580,6 +584,153 @@ def _classified_turn(
     )
 
 
+def _skill_turn(
+    *,
+    pack: PackManager,
+    pack_id: str,
+    run_id: str,
+    entity_id: str,
+    dialect: str,
+    user_text: str,
+    skill: Skill,
+    selected: dict[str, Any],
+    route: dict[str, Any],
+    directives: list[dict[str, Any]],
+    intake_cot: list[str],
+) -> ChatResponse:
+    """Fill the skill template, call its tool, and show that text on the lane."""
+    lane = str(selected.get("lane") or "")
+    allowed = list(selected.get("allowed_tools") or [])
+    view_label = _view_label(allowed)
+    view_data: dict[str, Any] = {}
+    if view_label:
+        viewed = run_named_query(view_label, _read_params(pack, {"entity_id": entity_id}))
+        view_data = viewed if isinstance(viewed, dict) else {"result": viewed}
+    session = _session_graph(entity_id)
+    filled, missing = render_template(skill.template, session, view_data)
+    logs = list(intake_cot)
+    if missing or filled is None:
+        names = ", ".join(missing)
+        reply = f"The message was not sent: missing required field(s): {names}."
+        return _skill_response(
+            pack=pack,
+            pack_id=pack_id,
+            run_id=run_id,
+            entity_id=entity_id,
+            dialect=dialect,
+            lane=lane,
+            user_text=user_text,
+            reply=reply,
+            agent_role=selected.get("agent_role"),
+            route=route,
+            directives=directives,
+            view_data=view_data,
+            debug_cot=logs,
+        )
+    tool_name = skill.allowed_tools[0]
+    params = {"message": filled}
+    context = {
+        "entity_id": entity_id,
+        "pack_id": pack_id,
+        "lane": lane,
+        "run_id": run_id,
+        "dialect": dialect,
+        "catalog": pack.catalog,
+    }
+    result = run_named_tool(pack, tool_name, params, context, skill.allowed_tools)
+    logs.append(tool_trace(tool_name, params))
+    status = str(result.get("status") or "")
+    if status == "error":
+        detail = str(result.get("error") or "").strip()
+        reply = "The message was not sent."
+        if detail:
+            reply = f"{reply} {detail}"
+        logs.append(f"run_named_tool {tool_name} status=error")
+        return _skill_response(
+            pack=pack,
+            pack_id=pack_id,
+            run_id=run_id,
+            entity_id=entity_id,
+            dialect=dialect,
+            lane=lane,
+            user_text=user_text,
+            reply=reply,
+            agent_role=selected.get("agent_role"),
+            route=route,
+            directives=directives,
+            view_data=view_data,
+            debug_cot=logs,
+        )
+    confirmation = str(result.get("confirmation") or "Sent to the policyholder.")
+    reply = f"{filled}\n\n{confirmation}"
+    final_route = route
+    final_directives = directives
+    if result.get("state_mutated") is True:
+        pack.activate()
+        build_session_graph(entity_id)
+        final_route = evaluate_playbook()
+        final_directives = _directives_of(final_route)
+        if view_label:
+            refreshed = run_named_query(view_label, _read_params(pack, {"entity_id": entity_id}))
+            if isinstance(refreshed, dict):
+                view_data = refreshed
+    return _skill_response(
+        pack=pack,
+        pack_id=pack_id,
+        run_id=run_id,
+        entity_id=entity_id,
+        dialect=dialect,
+        lane=lane,
+        user_text=user_text,
+        reply=reply,
+        agent_role=_agent_for_lane(final_directives, lane) or selected.get("agent_role"),
+        route=final_route,
+        directives=final_directives,
+        view_data=view_data,
+        debug_cot=logs,
+    )
+
+
+def _skill_response(
+    *,
+    pack: PackManager,
+    pack_id: str,
+    run_id: str,
+    entity_id: str,
+    dialect: str,
+    lane: str,
+    user_text: str,
+    reply: str,
+    agent_role: Any,
+    route: dict[str, Any],
+    directives: list[dict[str, Any]],
+    view_data: dict[str, Any],
+    debug_cot: list[str],
+) -> ChatResponse:
+    projected = project_directive(directives, lane)
+    transcript = _append_exchange(entity_id, lane, user_text, reply, agent_role)
+    acted = {
+        "letter_on_request": bool((projected or {}).get("letter_on_request")),
+        "view_data": view_data,
+    }
+    return _response(
+        pack_id=pack_id,
+        run_id=run_id,
+        entity_id=entity_id,
+        active_lane=lane,
+        terminal=bool((projected or {}).get("terminal", False)),
+        dialect=dialect,
+        chat_text=reply,
+        routing_summary=_summary_from(projected),
+        checks=list(route.get("checks") or []),
+        route=acted,
+        directives=directives,
+        lane_messages=transcript,
+        debug_cot=debug_cot,
+        playbook=pack.playbook,
+    )
+
+
 @router.post("/api/v1/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
     run_id = str(uuid.uuid4())
@@ -616,9 +767,10 @@ def chat(request: ChatRequest) -> ChatResponse:
         directives = _directives_of(route)
         intake_cot = [str(line) for line in (route.get("debug_cot") or [])]
         requested_lane = str(request.lane or "").strip()
+        classified = None
         if supplied and requested_lane:
-            turn = classify_turn(request.user_text, pack)
-            if turn.kind in {"fact", "question"}:
+            classified = classify_turn(request.user_text, pack)
+            if classified.kind in {"fact", "question"}:
                 return _classified_turn(
                     pack=pack,
                     pack_id=request.pack_id,
@@ -627,12 +779,12 @@ def chat(request: ChatRequest) -> ChatResponse:
                     lane=requested_lane,
                     user_text=request.user_text,
                     dialect=dialect,
-                    turn=turn,
+                    turn=classified,
                     route=route,
                     directives=directives,
                     intake_cot=intake_cot,
                 )
-            if turn.kind == "context_question":
+            if classified.kind == "context_question":
                 return _context_question(
                     pack=pack,
                     pack_id=request.pack_id,
@@ -647,6 +799,26 @@ def chat(request: ChatRequest) -> ChatResponse:
                     client=client,
                 )
         selected, notice = select_directive(directives, request.lane)
+        if (
+            classified is not None
+            and classified.kind == "directive"
+            and selected is not None
+        ):
+            skill = match_skill(pack.skills, request.user_text, selected)
+            if skill is not None:
+                return _skill_turn(
+                    pack=pack,
+                    pack_id=request.pack_id,
+                    run_id=run_id,
+                    entity_id=entity_id,
+                    dialect=dialect,
+                    user_text=request.user_text,
+                    skill=skill,
+                    selected=selected,
+                    route=route,
+                    directives=directives,
+                    intake_cot=[*orchestrator_note, *intake_cot],
+                )
         if selected is None:
             return _response(
                 pack_id=request.pack_id,

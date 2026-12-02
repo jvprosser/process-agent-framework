@@ -66,6 +66,16 @@ class PackManager:
             set(self.ontology_field_names()),
             dict(self.manifest.get("graph") or {}),
         )
+        from core.skills import known_template_fields, load_pack_skills, load_pack_tools
+
+        self.tools = load_pack_tools(self.root, self.pack_name)
+        self.skills = load_pack_skills(
+            self.root,
+            self.pack_name,
+            self.playbook,
+            self.tools,
+            known_template_fields(self),
+        )
         self._activate()
 
     def load_ontology(self) -> dict[str, Any]:

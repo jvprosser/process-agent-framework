@@ -114,6 +114,11 @@ writes:
     optional: [database]
     summary: Insert one pd_task row and one audit receipt
     sql: sql/create_pd_task.sql
+  write_collect_incident_sms:
+    required: [claim_id, run_id, message_id, body_text]
+    optional: [database, to_phone]
+    summary: Insert one COLLECT_INCIDENT_REPORT_NUMBER SMS row
+    sql: sql/write_collect_incident_sms.sql
   deny_claim:
     required: [run_id, event_json]
     optional: [database]
