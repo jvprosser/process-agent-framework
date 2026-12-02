@@ -18,6 +18,7 @@
     "eval_date": { "type": "string", "comment": "host YYYY-MM-DD injected by flatten_case (celpy has no now())" },
     "subrogation_indicator": { "type": "boolean" },
     "policy_id": { "type": "string" },
+    "policyholder_name": { "type": "string", "comment": "Primary POLICYHOLDER first and last name from person" },
     "insurable_object_id": { "type": "string" },
     "policy_covers_vehicle": { "type": "boolean" },
     "triangle": { "type": "boolean", "comment": "policy + vehicle + covers" },

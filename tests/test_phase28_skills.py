@@ -20,7 +20,7 @@ from core.skills import Skill, match_skill, render_template
 from main import app
 
 PACKS = REPO / "packs"
-SMS = "Please reply with the police incident report number for claim 401."
+SMS = "Jane Doe, please reply with the police incident report number for claim 401."
 
 
 class _Message:
@@ -188,6 +188,7 @@ def _post(monkeypatch, tmp_path, payload: dict, *, fail_write: bool = False):
     spine = payload.pop("_spine", None)
     row = spine if spine is not None else {
         "claim_id": 401,
+        "policyholder_name": "Jane Doe",
         "claim_status_code": "OPEN",
         "policy_id": 1001,
         "insurable_object_id": 201,
@@ -266,7 +267,7 @@ def test_a_blank_placeholder_does_not_call_the_tool(monkeypatch, tmp_path):
     root = _copy_claims(tmp_path / "pack")
     text = (root / "claims" / "skills" / "send_incident_sms.md").read_text(encoding="utf-8")
     text = text.replace(
-        'template: "Please reply with the police incident report number for claim {claim_id}."',
+        'template: "{policyholder_name}, please reply with the police incident report number for claim {claim_id}."',
         'template: "Number {incident_report_number}"',
     )
     _rewrite_skill(root, text)

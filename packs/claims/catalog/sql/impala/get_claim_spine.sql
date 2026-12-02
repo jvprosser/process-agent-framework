@@ -38,7 +38,16 @@ SELECT
   END AS has_adjuster,
   c.policy_coverage_id,
   cov.coverage_type_code,
-  cl.claim_lifecycle_id
+  cl.claim_lifecycle_id,
+  (
+    SELECT TRIM(CONCAT(pe.first_name, ' ', pe.last_name))
+    FROM ${var:database}.policy_party_role pr
+    JOIN ${var:database}.person pe ON pe.party_id = pr.party_id
+    WHERE pr.policy_id = c.policy_id
+      AND UPPER(pr.role_type_code) = 'POLICYHOLDER'
+      AND pr.is_primary_role = TRUE
+    LIMIT 1
+  ) AS policyholder_name
 FROM ${var:database}.claim c
 LEFT JOIN ${var:database}.loss_event le ON c.loss_event_id = le.loss_event_id
 LEFT JOIN ${var:database}.insurance_policy p ON c.policy_id = p.policy_id
